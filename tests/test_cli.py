@@ -21,6 +21,18 @@ class CLITests(unittest.TestCase):
                 ]
             )
 
+        with self.assertRaises(SystemExit):
+            parser.parse_args(
+                [
+                    "--input",
+                    "in.mp4",
+                    "--output",
+                    "out.mp4",
+                    "--black-threshold",
+                    "10",
+                ]
+            )
+
     def test_parser_supports_new_runtime_controls(self) -> None:
         parser = build_arg_parser()
         args = parser.parse_args(
@@ -33,14 +45,14 @@ class CLITests(unittest.TestCase):
                 "bf16",
                 "--gpu-parallel-mode",
                 "auto",
-                "--max-parallel-workers",
+                "--workers",
                 "2",
             ]
         )
 
         self.assertEqual(args.precision, "bf16")
         self.assertEqual(args.gpu_parallel_mode, "auto")
-        self.assertEqual(args.max_parallel_workers, 2)
+        self.assertEqual(args.workers, 2)
 
     def test_gpu_parallel_defaults_to_parallel(self) -> None:
         parser = build_arg_parser()

@@ -1,3 +1,4 @@
+import time
 import unittest
 from dataclasses import dataclass
 
@@ -17,13 +18,15 @@ class FakeBackend:
     delay_map: dict[int, float] | None = None
 
     def infer_segment(self, left_frame: np.ndarray, right_frame: np.ndarray, num_frames: int) -> list[np.ndarray]:
-        del left_frame, right_frame
+        del right_frame
+        if self.delay_map:
+            time.sleep(self.delay_map.get(int(left_frame[0, 0, 0]), 0.0))
         count = num_frames - 1 if self.wrong_count and num_frames > 0 else num_frames
         return [make_frame(100 + index) for index in range(count)]
 
 
 class InterpolatorTests(unittest.TestCase):
-    def test_replaces_only_repairable_black_segments_and_keeps_frame_count(self) -> None:
+    def test_repair_streaming_replaces_only_repairable_black_segments_and_keeps_frame_count(self) -> None:
         frames = [
             make_frame(10),
             make_frame(0),
@@ -38,20 +41,26 @@ class InterpolatorTests(unittest.TestCase):
         )
         pipeline = BlackFrameRepairPipeline(
             backend_factory=lambda: FakeBackend(),
-            black_threshold=1.0,
             max_interp_frames=3,
             gpu_parallel_mode="serial",
         )
+        mask = pipeline.detect_black_frame_mask(iter(video.frames))
+        output_frames: list[np.ndarray] = []
 
-        result = pipeline.repair(video)
+        result = pipeline.repair_streaming(
+            frames=iter(video.frames),
+            metadata=video.metadata,
+            mask=mask,
+            write_frame=output_frames.append,
+        )
 
-        self.assertEqual(len(result.output.frames), len(frames))
-        self.assertTrue(np.array_equal(result.output.frames[0], frames[0]))
-        self.assertTrue(np.array_equal(result.output.frames[3], frames[3]))
-        self.assertTrue(np.array_equal(result.output.frames[4], frames[4]))
-        self.assertTrue(np.array_equal(result.output.frames[5], frames[5]))
-        self.assertTrue(np.array_equal(result.output.frames[1], make_frame(100)))
-        self.assertTrue(np.array_equal(result.output.frames[2], make_frame(101)))
+        self.assertEqual(len(output_frames), len(frames))
+        self.assertTrue(np.array_equal(output_frames[0], frames[0]))
+        self.assertTrue(np.array_equal(output_frames[3], frames[3]))
+        self.assertTrue(np.array_equal(output_frames[4], frames[4]))
+        self.assertTrue(np.array_equal(output_frames[5], frames[5]))
+        self.assertTrue(np.array_equal(output_frames[1], make_frame(100)))
+        self.assertTrue(np.array_equal(output_frames[2], make_frame(101)))
         self.assertEqual(result.total_black_frames, 3)
         self.assertEqual(result.total_repairable_frames, 2)
         self.assertEqual(result.repaired_segments, 1)
@@ -65,20 +74,26 @@ class InterpolatorTests(unittest.TestCase):
         )
         pipeline = BlackFrameRepairPipeline(
             backend_factory=lambda: FakeBackend(wrong_count=True),
-            black_threshold=1.0,
             max_interp_frames=3,
             gpu_parallel_mode="serial",
         )
+        mask = pipeline.detect_black_frame_mask(iter(video.frames))
+        output_frames: list[np.ndarray] = []
 
-        result = pipeline.repair(video)
+        result = pipeline.repair_streaming(
+            frames=iter(video.frames),
+            metadata=video.metadata,
+            mask=mask,
+            write_frame=output_frames.append,
+        )
 
-        self.assertTrue(np.array_equal(result.output.frames[1], frames[1]))
-        self.assertTrue(np.array_equal(result.output.frames[2], frames[2]))
+        self.assertTrue(np.array_equal(output_frames[1], frames[1]))
+        self.assertTrue(np.array_equal(output_frames[2], frames[2]))
         self.assertEqual(result.repaired_segments, 0)
         self.assertEqual(result.skipped_segments, 1)
         self.assertEqual(result.total_repairable_frames, 2)
 
-    def test_auto_parallel_keeps_output_order(self) -> None:
+    def test_parallel_streaming_keeps_output_order_when_segments_finish_out_of_order(self) -> None:
         frames = [
             make_frame(10),
             make_frame(0),
@@ -92,23 +107,30 @@ class InterpolatorTests(unittest.TestCase):
             frames=frames,
         )
         pipeline = BlackFrameRepairPipeline(
-            backend_factory=lambda: FakeBackend(),
-            black_threshold=1.0,
+            backend_factory=lambda: FakeBackend(delay_map={10: 0.05, 30: 0.0}),
             max_interp_frames=2,
             gpu_parallel_mode="parallel",
-            max_parallel_workers=2,
+            workers=2,
+            device="cuda:0",
+        )
+        mask = pipeline.detect_black_frame_mask(iter(video.frames))
+        output_frames: list[np.ndarray] = []
+
+        pipeline.repair_streaming(
+            frames=iter(video.frames),
+            metadata=video.metadata,
+            mask=mask,
+            write_frame=output_frames.append,
         )
 
-        result = pipeline.repair(video)
+        self.assertTrue(np.array_equal(output_frames[1], make_frame(100)))
+        self.assertTrue(np.array_equal(output_frames[4], make_frame(100)))
+        self.assertTrue(np.array_equal(output_frames[0], frames[0]))
+        self.assertTrue(np.array_equal(output_frames[2], frames[2]))
+        self.assertTrue(np.array_equal(output_frames[3], frames[3]))
+        self.assertTrue(np.array_equal(output_frames[5], frames[5]))
 
-        self.assertTrue(np.array_equal(result.output.frames[1], make_frame(100)))
-        self.assertTrue(np.array_equal(result.output.frames[4], make_frame(100)))
-        self.assertTrue(np.array_equal(result.output.frames[0], frames[0]))
-        self.assertTrue(np.array_equal(result.output.frames[2], frames[2]))
-        self.assertTrue(np.array_equal(result.output.frames[3], frames[3]))
-        self.assertTrue(np.array_equal(result.output.frames[5], frames[5]))
-
-    def test_stream_repair_preserves_non_black_frames_without_preloading(self) -> None:
+    def test_streaming_supports_true_single_pass_repair(self) -> None:
         frames = [
             make_frame(10),
             make_frame(0),
@@ -119,14 +141,13 @@ class InterpolatorTests(unittest.TestCase):
         metadata = VideoMetadata(width=4, height=4, fps=24.0, total_frames=len(frames))
         pipeline = BlackFrameRepairPipeline(
             backend_factory=lambda: FakeBackend(),
-            black_threshold=1.0,
             max_interp_frames=3,
             gpu_parallel_mode="serial",
         )
-        mask = pipeline.detect_black_frame_mask(iter(frames), 1.0)
+        mask = [False, True, True, False, False]
         written_frames: list[np.ndarray] = []
 
-        result = pipeline.repair_stream_to_writer(
+        result = pipeline.repair_streaming(
             frames=iter(frames),
             metadata=metadata,
             mask=mask,
@@ -139,7 +160,7 @@ class InterpolatorTests(unittest.TestCase):
         self.assertTrue(np.array_equal(written_frames[4], frames[4]))
         self.assertTrue(np.array_equal(written_frames[1], make_frame(100)))
         self.assertTrue(np.array_equal(written_frames[2], make_frame(101)))
-        self.assertEqual(result.total_repairable_frames, 2)
+        self.assertEqual(result.repaired_segments, 1)
 
 
 if __name__ == "__main__":

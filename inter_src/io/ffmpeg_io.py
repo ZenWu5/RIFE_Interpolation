@@ -3,9 +3,13 @@ from __future__ import annotations
 from fractions import Fraction
 from pathlib import Path
 from typing import Iterator
+import re
+import subprocess
 
 import av
+import numpy as np
 
+from inter_src.utils.progress import NullProgress, ProgressHandle
 from inter_src.utils.types import VideoData, VideoMetadata
 
 
@@ -49,6 +53,7 @@ class FFmpegVideoWriter:
 class FFmpegVideoIO:
     VIDEO_CODEC = "libx264rgb"
     PIX_FMT = "rgb24"
+    DETECTION_FILTER = "format=gray,showinfo"
 
     def probe_video(self, path: str | Path) -> VideoMetadata:
         video_path = Path(path)
@@ -72,6 +77,166 @@ class FFmpegVideoIO:
             stream = container.streams.video[0]
             for frame in container.decode(stream):
                 yield frame.to_ndarray(format="bgr24")
+
+    def iter_rawvideo_frames(self, path: str | Path, metadata: VideoMetadata) -> Iterator:
+        command = self.build_rawvideo_command(path)
+        frame_size = int(metadata.width) * int(metadata.height) * 3
+        if frame_size <= 0:
+            raise ValueError("Invalid video metadata for rawvideo decoding.")
+        process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            if process.stdout is None:
+                raise RuntimeError("FFmpeg rawvideo process did not expose stdout for frame reading.")
+            while True:
+                payload = self._read_exact(process.stdout, frame_size)
+                if not payload:
+                    break
+                if len(payload) != frame_size:
+                    raise RuntimeError("FFmpeg rawvideo decode produced a partial frame payload.")
+                frame = np.frombuffer(payload, dtype=np.uint8).reshape((metadata.height, metadata.width, 3))
+                yield np.ascontiguousarray(frame)
+            return_code = process.wait()
+            if return_code != 0:
+                stderr_output = b""
+                if process.stderr is not None:
+                    stderr_output = process.stderr.read()
+                raise RuntimeError(
+                    f"FFmpeg rawvideo decode failed with code {return_code}: {stderr_output.decode('utf-8', errors='replace')}"
+                )
+        finally:
+            if process.stdout is not None:
+                process.stdout.close()
+            if process.stderr is not None:
+                process.stderr.close()
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+    def detect_black_mask(
+        self,
+        path: str | Path,
+        metadata: VideoMetadata,
+        progress: ProgressHandle | None = None,
+    ) -> list[bool]:
+        command = self.build_blackframe_command(path)
+        process = subprocess.Popen(
+            command,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        try:
+            if process.stderr is None:
+                raise RuntimeError("FFmpeg detection process did not expose stderr for parsing.")
+            expected_total = metadata.total_frames if metadata.total_frames > 0 else None
+            mask = self.parse_detection_stream(process.stderr, expected_total, progress)
+            return_code = process.wait()
+            if return_code != 0:
+                raise RuntimeError(f"FFmpeg detection failed with code {return_code}.")
+            return mask
+        finally:
+            if process.stderr is not None:
+                process.stderr.close()
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+    @classmethod
+    def build_blackframe_command(cls, path: str | Path) -> list[str]:
+        return [
+            "ffmpeg",
+            "-hide_banner",
+            "-nostats",
+            "-loglevel",
+            "info",
+            "-threads",
+            "1",
+            "-filter_threads",
+            "1",
+            "-i",
+            str(Path(path)),
+            "-vf",
+            cls.DETECTION_FILTER,
+            "-an",
+            "-f",
+            "null",
+            "-",
+        ]
+
+    @staticmethod
+    def build_rawvideo_command(path: str | Path) -> list[str]:
+        return [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(Path(path)),
+            "-map",
+            "0:v:0",
+            "-an",
+            "-sn",
+            "-dn",
+            "-pix_fmt",
+            "bgr24",
+            "-f",
+            "rawvideo",
+            "-",
+        ]
+
+    @staticmethod
+    def parse_detection_stream(
+        lines: Iterator[str] | list[str],
+        total_frames: int | None,
+        progress: ProgressHandle | None = None,
+    ) -> list[bool]:
+        handle = progress or NullProgress()
+        showinfo_pattern = re.compile(
+            r"n:\s*(\d+).*?mean:\[(\d+)\].*?stdev:\[([0-9]+(?:\.[0-9]+)?)\]"
+        )
+        parsed: dict[int, bool] = {}
+
+        for raw_line in lines:
+            line = raw_line.strip()
+            showinfo_match = showinfo_pattern.search(line)
+            if showinfo_match:
+                frame_index = int(showinfo_match.group(1))
+                mean_value = int(showinfo_match.group(2))
+                stdev_value = float(showinfo_match.group(3))
+                parsed[frame_index] = mean_value == 0 and stdev_value == 0.0
+                handle.update(1)
+
+        expected_total = len(parsed) if total_frames is None else total_frames
+        if len(parsed) != expected_total:
+            raise ValueError(f"FFmpeg detection output produced {len(parsed)} frames, expected {expected_total}.")
+        if set(parsed) != set(range(expected_total)):
+            raise ValueError("FFmpeg detection output frame indices are incomplete or out of order.")
+        return [parsed[index] for index in range(expected_total)]
+
+    @classmethod
+    def parse_detection_output(
+        cls,
+        lines: list[str],
+        total_frames: int | None,
+        progress: ProgressHandle | None = None,
+    ) -> list[bool]:
+        return cls.parse_detection_stream(lines, total_frames, progress)
+
+    @staticmethod
+    def _read_exact(stream, expected_size: int) -> bytes:
+        chunks = bytearray()
+        while len(chunks) < expected_size:
+            chunk = stream.read(expected_size - len(chunks))
+            if not chunk:
+                break
+            chunks.extend(chunk)
+        return bytes(chunks)
 
     def read_video(self, path: str | Path) -> VideoData:
         metadata = self.probe_video(path)
