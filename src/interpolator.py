@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import queue
+import threading
 from typing import Callable, Iterable
 
 import cv2
 import numpy as np
 
-from inter_src.utils.progress import NullProgress, ProgressHandle, create_progress
-from inter_src.utils.scheduler import SegmentScheduler
-from inter_src.utils.types import (
+from src.utils.progress import NullProgress, ProgressHandle, create_progress
+from src.utils.scheduler import SegmentScheduler
+from src.utils.types import (
     BlackFrameSegment,
     FrameArray,
     RepairSummary,
@@ -19,6 +21,9 @@ from inter_src.utils.types import (
 
 
 BackendFactory = Callable[[], object]
+_END_OF_STREAM = object()
+_FRAME_PREFETCH_CAPACITY = 256
+_WRITE_QUEUE_CAPACITY = 64
 
 
 @dataclass(slots=True)
@@ -27,6 +32,27 @@ class _OutputChunk:
     frames: list[FrameArray]
     repair_progress_units: int = 0
     repaired_segment: bool = False
+
+
+@dataclass(slots=True)
+class _PipelineStats:
+    tasks_submitted: int = 0
+    max_frame_queue_depth: int = 0
+    max_write_queue_depth: int = 0
+
+
+@dataclass(slots=True)
+class _DecodeProducer:
+    queue: "queue.Queue[object]"
+    thread: threading.Thread
+    errors: list[BaseException]
+
+
+@dataclass(slots=True)
+class _WriterConsumer:
+    queue: "queue.Queue[object]"
+    thread: threading.Thread
+    errors: list[BaseException]
 
 
 @dataclass(slots=True)
@@ -63,6 +89,7 @@ class BlackFrameRepairPipeline:
         all_segments_map = {segment.start_idx: segment for segment in segments}
         pending_chunks: dict[int, _OutputChunk] = {}
         pending_tasks: dict[int, RepairTask] = {}
+        stats = _PipelineStats()
         scheduler = SegmentScheduler(
             backend_factory=self.backend_factory,
             mode=self.gpu_parallel_mode,
@@ -71,23 +98,24 @@ class BlackFrameRepairPipeline:
         )
         repaired_segments = 0
         repair_progress = create_progress(total_repairable_frames, "Repairing black frames") if total_repairable_frames else NullProgress()
-        frame_iter = iter(frames)
+        decode_producer = self._start_decode_producer(frames, stats)
+        writer_consumer = self._start_writer_consumer(write_frame, stats)
         frame_index = 0
         next_output_index = 0
         previous_valid_frame: FrameArray | None = None
         try:
             while frame_index < metadata.total_frames:
-                frame = np.ascontiguousarray(next(frame_iter).copy())
+                frame = self._read_prefetched_frame(decode_producer)
                 if not mask[frame_index]:
                     pending_chunks[frame_index] = _OutputChunk(start_idx=frame_index, frames=[frame])
-                    previous_valid_frame = frame.copy()
+                    previous_valid_frame = frame
                     frame_index += 1
                     repaired_segments, next_output_index = self._flush_ready_chunks(
                         scheduler=scheduler,
                         pending_tasks=pending_tasks,
                         pending_chunks=pending_chunks,
                         next_output_index=next_output_index,
-                        write_frame=write_frame,
+                        emit_chunk=lambda chunk: self._emit_chunk(writer_consumer, chunk, repair_progress, stats),
                         repair_progress=repair_progress,
                         repaired_segments=repaired_segments,
                         blocking=False,
@@ -99,20 +127,21 @@ class BlackFrameRepairPipeline:
                     raise RuntimeError(f"Missing black frame segment metadata for frame {frame_index}.")
                 original_black_frames = [frame]
                 for _ in range(segment.length - 1):
-                    original_black_frames.append(np.ascontiguousarray(next(frame_iter).copy()))
+                    original_black_frames.append(self._read_prefetched_frame(decode_producer))
                 right_anchor: FrameArray | None = None
                 if segment.end_idx < metadata.total_frames - 1:
-                    right_anchor = np.ascontiguousarray(next(frame_iter).copy())
+                    right_anchor = self._read_prefetched_frame(decode_producer)
                 repairable_segment = repairable_map.get(segment.start_idx)
                 if repairable_segment is not None and previous_valid_frame is not None and right_anchor is not None:
                     task = RepairTask(
                         segment=repairable_segment,
-                        left_anchor=np.ascontiguousarray(previous_valid_frame.copy()),
-                        right_anchor=np.ascontiguousarray(right_anchor.copy()),
-                        original_black_frames=original_black_frames,
+                        left_anchor=self._copy_frame(previous_valid_frame),
+                        right_anchor=self._copy_frame(right_anchor),
+                        original_black_frames=[self._copy_frame(candidate) for candidate in original_black_frames],
                     )
                     pending_tasks[segment.start_idx] = task
                     scheduler.submit(task)
+                    stats.tasks_submitted += 1
                 else:
                     frames_to_write = list(original_black_frames)
                     if right_anchor is not None:
@@ -122,7 +151,7 @@ class BlackFrameRepairPipeline:
                         frames=frames_to_write,
                     )
                 if right_anchor is not None:
-                    previous_valid_frame = right_anchor.copy()
+                    previous_valid_frame = right_anchor
                     frame_index = segment.end_idx + 2
                 else:
                     frame_index = segment.end_idx + 1
@@ -131,7 +160,7 @@ class BlackFrameRepairPipeline:
                     pending_tasks=pending_tasks,
                     pending_chunks=pending_chunks,
                     next_output_index=next_output_index,
-                    write_frame=write_frame,
+                    emit_chunk=lambda chunk: self._emit_chunk(writer_consumer, chunk, repair_progress, stats),
                     repair_progress=repair_progress,
                     repaired_segments=repaired_segments,
                     blocking=False,
@@ -141,7 +170,7 @@ class BlackFrameRepairPipeline:
                 pending_tasks=pending_tasks,
                 pending_chunks=pending_chunks,
                 next_output_index=next_output_index,
-                write_frame=write_frame,
+                emit_chunk=lambda chunk: self._emit_chunk(writer_consumer, chunk, repair_progress, stats),
                 repair_progress=repair_progress,
                 repaired_segments=repaired_segments,
                 blocking=True,
@@ -151,6 +180,8 @@ class BlackFrameRepairPipeline:
                     f"Streaming repair wrote {next_output_index} frames, expected {metadata.total_frames}."
                 )
         finally:
+            self._stop_decode_producer(decode_producer)
+            self._stop_writer_consumer(writer_consumer)
             scheduler.close()
             repair_progress.close()
 
@@ -164,6 +195,9 @@ class BlackFrameRepairPipeline:
             detection_info={
                 "segments": len(segments),
                 "repairable_segments": len(repairable_segments),
+                "tasks_submitted": stats.tasks_submitted,
+                "max_frame_queue_depth": stats.max_frame_queue_depth,
+                "max_write_queue_depth": stats.max_write_queue_depth,
             },
         )
 
@@ -173,7 +207,7 @@ class BlackFrameRepairPipeline:
         pending_tasks: dict[int, RepairTask],
         pending_chunks: dict[int, _OutputChunk],
         next_output_index: int,
-        write_frame: Callable[[FrameArray], None],
+        emit_chunk: Callable[[_OutputChunk], None],
         repair_progress: ProgressHandle,
         repaired_segments: int,
         blocking: bool,
@@ -182,10 +216,7 @@ class BlackFrameRepairPipeline:
         while True:
             chunk = pending_chunks.get(next_output_index)
             if chunk is not None:
-                for output_frame in chunk.frames:
-                    write_frame(output_frame)
-                if chunk.repair_progress_units:
-                    repair_progress.update(chunk.repair_progress_units)
+                emit_chunk(chunk)
                 if chunk.repaired_segment:
                     repaired_segments += 1
                 next_output_index += len(chunk.frames)
@@ -216,6 +247,90 @@ class BlackFrameRepairPipeline:
                 repaired_segment=used_repaired_output,
             )
         return chunks
+
+    @staticmethod
+    def _start_decode_producer(frames: Iterable[FrameArray], stats: _PipelineStats) -> _DecodeProducer:
+        frame_queue: "queue.Queue[object]" = queue.Queue(maxsize=_FRAME_PREFETCH_CAPACITY)
+        errors: list[BaseException] = []
+
+        def producer() -> None:
+            try:
+                for frame in frames:
+                    frame_queue.put(frame)
+                    stats.max_frame_queue_depth = max(stats.max_frame_queue_depth, frame_queue.qsize())
+            except BaseException as exc:  # pragma: no cover - exercised in integration
+                errors.append(exc)
+            finally:
+                frame_queue.put(_END_OF_STREAM)
+
+        thread = threading.Thread(target=producer, name="repair-decode-producer", daemon=True)
+        thread.start()
+        return _DecodeProducer(queue=frame_queue, thread=thread, errors=errors)
+
+    @staticmethod
+    def _read_prefetched_frame(producer: _DecodeProducer) -> FrameArray:
+        item = producer.queue.get()
+        try:
+            if item is _END_OF_STREAM:
+                if producer.errors:
+                    raise RuntimeError("Decode producer failed.") from producer.errors[0]
+                raise RuntimeError("Decode producer ended before all expected frames were consumed.")
+            if not isinstance(item, np.ndarray):
+                raise RuntimeError("Decode producer emitted an invalid frame payload.")
+            return item
+        finally:
+            producer.queue.task_done()
+
+    @staticmethod
+    def _stop_decode_producer(producer: _DecodeProducer) -> None:
+        producer.thread.join()
+
+    @staticmethod
+    def _start_writer_consumer(
+        write_frame: Callable[[FrameArray], None],
+        stats: _PipelineStats,
+    ) -> _WriterConsumer:
+        write_queue: "queue.Queue[object]" = queue.Queue(maxsize=_WRITE_QUEUE_CAPACITY)
+        errors: list[BaseException] = []
+
+        def consumer() -> None:
+            while True:
+                item = write_queue.get()
+                try:
+                    if item is _END_OF_STREAM:
+                        return
+                    if not isinstance(item, _OutputChunk):
+                        raise RuntimeError("Writer consumer received an invalid output chunk.")
+                    for frame in item.frames:
+                        write_frame(frame)
+                except BaseException as exc:  # pragma: no cover - exercised in integration
+                    errors.append(exc)
+                    return
+                finally:
+                    write_queue.task_done()
+
+        thread = threading.Thread(target=consumer, name="repair-writer-consumer", daemon=True)
+        thread.start()
+        return _WriterConsumer(queue=write_queue, thread=thread, errors=errors)
+
+    @staticmethod
+    def _emit_chunk(
+        consumer: _WriterConsumer,
+        chunk: _OutputChunk,
+        repair_progress: ProgressHandle,
+        stats: _PipelineStats,
+    ) -> None:
+        consumer.queue.put(chunk)
+        stats.max_write_queue_depth = max(stats.max_write_queue_depth, consumer.queue.qsize())
+        if chunk.repair_progress_units:
+            repair_progress.update(chunk.repair_progress_units)
+
+    @staticmethod
+    def _stop_writer_consumer(consumer: _WriterConsumer) -> None:
+        consumer.queue.put(_END_OF_STREAM)
+        consumer.thread.join()
+        if consumer.errors:
+            raise RuntimeError("Writer consumer failed.") from consumer.errors[0]
 
     @staticmethod
     def is_black_frame(frame: FrameArray) -> bool:
@@ -269,7 +384,23 @@ class BlackFrameRepairPipeline:
                 return result.task.original_black_frames, False
             if frame.shape != reference_shape:
                 return result.task.original_black_frames, False
-            if frame.dtype != reference_dtype:
-                frame = frame.astype(reference_dtype, copy=False)
-            normalized.append(np.ascontiguousarray(frame))
+            normalized_frame = BlackFrameRepairPipeline._normalize_output_frame(frame, reference_dtype)
+            if normalized_frame is None:
+                return result.task.original_black_frames, False
+            normalized.append(normalized_frame)
         return normalized, True
+
+    @staticmethod
+    def _copy_frame(frame: FrameArray) -> FrameArray:
+        return frame.copy(order="C")
+
+    @staticmethod
+    def _normalize_output_frame(frame: FrameArray, reference_dtype) -> FrameArray | None:
+        normalized = frame
+        if normalized.dtype != reference_dtype:
+            normalized = normalized.astype(reference_dtype, copy=False)
+        if not normalized.flags.c_contiguous:
+            normalized = np.ascontiguousarray(normalized)
+        if normalized.dtype != reference_dtype:
+            return None
+        return normalized

@@ -1,4 +1,4 @@
-from inter_src.cli import main as cli_main
+from src.cli import main as cli_main
 
 
 def main() -> int:

@@ -2,15 +2,15 @@ from __future__ import annotations
 
 from fractions import Fraction
 from pathlib import Path
-from typing import Iterator
+from typing import BinaryIO, Iterator
 import re
 import subprocess
 
 import av
 import numpy as np
 
-from inter_src.utils.progress import NullProgress, ProgressHandle
-from inter_src.utils.types import VideoData, VideoMetadata
+from src.utils.progress import NullProgress, ProgressHandle
+from src.utils.types import VideoData, VideoMetadata
 
 
 class FFmpegVideoWriter:
@@ -19,41 +19,97 @@ class FFmpegVideoWriter:
         self._metadata = metadata
         self._codec = codec
         self._pix_fmt = pix_fmt
-        self._container: av.container.OutputContainer | None = None
-        self._stream: av.video.stream.VideoStream | None = None
+        self._process: subprocess.Popen[bytes] | None = None
+        self._stdin: BinaryIO | None = None
 
     def __enter__(self) -> "FFmpegVideoWriter":
-        self._container = av.open(str(self._output_path), mode="w")
-        rate = Fraction(max(1, round(self._metadata.fps)), 1)
-        self._stream = self._container.add_stream(self._codec, rate=rate)
-        self._stream.width = int(self._metadata.width)
-        self._stream.height = int(self._metadata.height)
-        self._stream.pix_fmt = self._pix_fmt
-        self._stream.options = {"crf": "0", "preset": "ultrafast"}
+        self._process = subprocess.Popen(
+            self._build_command(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        if self._process.stdin is None:
+            raise RuntimeError("FFmpegVideoWriter did not expose stdin for rawvideo input.")
+        self._stdin = self._process.stdin
         return self
 
     def write(self, array) -> None:
-        if self._container is None or self._stream is None:
+        if self._process is None or self._stdin is None:
             raise RuntimeError("FFmpegVideoWriter is not open.")
-        frame = av.VideoFrame.from_ndarray(array[:, :, ::-1], format="rgb24")
-        for packet in self._stream.encode(frame):
-            self._container.mux(packet)
+        frame = array if array.flags.c_contiguous else np.ascontiguousarray(array)
+        try:
+            self._stdin.write(memoryview(frame).cast("B"))
+        except BrokenPipeError as exc:
+            raise RuntimeError(self._collect_process_error("FFmpeg writer pipe closed unexpectedly.")) from exc
 
     def __exit__(self, exc_type, exc, tb) -> None:
-        if self._container is None or self._stream is None:
+        if self._process is None:
             return None
-        for packet in self._stream.encode(None):
-            self._container.mux(packet)
-        self._container.close()
-        self._container = None
-        self._stream = None
+        try:
+            if self._stdin is not None:
+                self._stdin.close()
+            return_code = self._process.wait()
+            if exc_type is None and return_code != 0:
+                raise RuntimeError(self._collect_process_error(f"FFmpeg writer failed with code {return_code}."))
+        finally:
+            if self._process.stderr is not None:
+                self._process.stderr.close()
+            self._stdin = None
+            self._process = None
         return None
+
+    def _build_command(self) -> list[str]:
+        fps = Fraction(str(self._metadata.fps)).limit_denominator(1000)
+        return [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "bgr24",
+            "-video_size",
+            f"{int(self._metadata.width)}x{int(self._metadata.height)}",
+            "-framerate",
+            f"{fps.numerator}/{fps.denominator}",
+            "-i",
+            "-",
+            "-an",
+            "-c:v",
+            self._codec,
+            "-pix_fmt",
+            self._pix_fmt,
+            "-crf",
+            "0",
+            "-preset",
+            "ultrafast",
+            str(self._output_path),
+        ]
+
+    def _collect_process_error(self, prefix: str) -> str:
+        if self._process is None or self._process.stderr is None:
+            return prefix
+        stderr_output = self._process.stderr.read().decode("utf-8", errors="replace").strip()
+        if not stderr_output:
+            return prefix
+        return f"{prefix} {stderr_output}"
 
 
 class FFmpegVideoIO:
     VIDEO_CODEC = "libx264rgb"
     PIX_FMT = "rgb24"
     DETECTION_FILTER = "format=gray,showinfo"
+    NVDEC_DETECTION_FILTER = "hwdownload,format=nv12,format=gray,showinfo"
+    NVDEC_RAWVIDEO_FILTER = "hwdownload,format=bgr24"
+    REPAIR_THREAD_QUEUE_SIZE = "1024"
+    REPAIR_THREADS = "0"
+    REPAIR_THREAD_TYPE = "frame"
+
+    def __init__(self, decode_accel: str = "cpu") -> None:
+        self.decode_accel = decode_accel
 
     def probe_video(self, path: str | Path) -> VideoMetadata:
         video_path = Path(path)
@@ -79,7 +135,7 @@ class FFmpegVideoIO:
                 yield frame.to_ndarray(format="bgr24")
 
     def iter_rawvideo_frames(self, path: str | Path, metadata: VideoMetadata) -> Iterator:
-        command = self.build_rawvideo_command(path)
+        command = self.build_repair_rawvideo_command(path, self.decode_accel)
         frame_size = int(metadata.width) * int(metadata.height) * 3
         if frame_size <= 0:
             raise ValueError("Invalid video metadata for rawvideo decoding.")
@@ -92,13 +148,13 @@ class FFmpegVideoIO:
             if process.stdout is None:
                 raise RuntimeError("FFmpeg rawvideo process did not expose stdout for frame reading.")
             while True:
-                payload = self._read_exact(process.stdout, frame_size)
-                if not payload:
+                frame = np.empty((metadata.height, metadata.width, 3), dtype=np.uint8)
+                bytes_read = self._read_exact_into(process.stdout, memoryview(frame).cast("B"))
+                if bytes_read == 0:
                     break
-                if len(payload) != frame_size:
+                if bytes_read != frame_size:
                     raise RuntimeError("FFmpeg rawvideo decode produced a partial frame payload.")
-                frame = np.frombuffer(payload, dtype=np.uint8).reshape((metadata.height, metadata.width, 3))
-                yield np.ascontiguousarray(frame)
+                yield frame
             return_code = process.wait()
             if return_code != 0:
                 stderr_output = b""
@@ -122,7 +178,7 @@ class FFmpegVideoIO:
         metadata: VideoMetadata,
         progress: ProgressHandle | None = None,
     ) -> list[bool]:
-        command = self.build_blackframe_command(path)
+        command = self.build_blackframe_command(path, self.decode_accel)
         process = subprocess.Popen(
             command,
             stdout=subprocess.DEVNULL,
@@ -148,47 +204,75 @@ class FFmpegVideoIO:
                 process.wait()
 
     @classmethod
-    def build_blackframe_command(cls, path: str | Path) -> list[str]:
-        return [
+    def build_blackframe_command(cls, path: str | Path, decode_accel: str = "cpu") -> list[str]:
+        command = [
             "ffmpeg",
             "-hide_banner",
             "-nostats",
             "-loglevel",
             "info",
-            "-threads",
-            "1",
-            "-filter_threads",
-            "1",
-            "-i",
-            str(Path(path)),
-            "-vf",
-            cls.DETECTION_FILTER,
-            "-an",
-            "-f",
-            "null",
-            "-",
         ]
+        command.extend(cls._decode_accel_args(decode_accel))
+        command.extend(
+            [
+                "-threads",
+                "1",
+                "-filter_threads",
+                "1",
+                "-i",
+                str(Path(path)),
+                "-vf",
+                cls._detection_filter_for(decode_accel),
+                "-an",
+                "-f",
+                "null",
+                "-",
+            ]
+        )
+        return command
 
-    @staticmethod
-    def build_rawvideo_command(path: str | Path) -> list[str]:
-        return [
+    @classmethod
+    def build_repair_rawvideo_command(cls, path: str | Path, decode_accel: str = "cpu") -> list[str]:
+        command = [
             "ffmpeg",
             "-hide_banner",
             "-loglevel",
             "error",
-            "-i",
-            str(Path(path)),
-            "-map",
-            "0:v:0",
-            "-an",
-            "-sn",
-            "-dn",
-            "-pix_fmt",
-            "bgr24",
-            "-f",
-            "rawvideo",
-            "-",
+            "-thread_queue_size",
+            cls.REPAIR_THREAD_QUEUE_SIZE,
         ]
+        command.extend(cls._decode_accel_args(decode_accel))
+        command.extend(
+            [
+                "-threads",
+                cls.REPAIR_THREADS,
+                "-thread_type",
+                cls.REPAIR_THREAD_TYPE,
+                "-i",
+                str(Path(path)),
+                "-map",
+                "0:v:0",
+                "-an",
+                "-sn",
+                "-dn",
+            ]
+        )
+        if decode_accel == "nvdec":
+            command.extend(["-vf", cls.NVDEC_RAWVIDEO_FILTER])
+        command.extend(
+            [
+                "-pix_fmt",
+                "bgr24",
+                "-f",
+                "rawvideo",
+                "-",
+            ]
+        )
+        return command
+
+    @classmethod
+    def build_rawvideo_command(cls, path: str | Path, decode_accel: str = "cpu") -> list[str]:
+        return cls.build_repair_rawvideo_command(path, decode_accel)
 
     @staticmethod
     def parse_detection_stream(
@@ -228,15 +312,33 @@ class FFmpegVideoIO:
     ) -> list[bool]:
         return cls.parse_detection_stream(lines, total_frames, progress)
 
+    @classmethod
+    def _detection_filter_for(cls, decode_accel: str) -> str:
+        if decode_accel == "nvdec":
+            return cls.NVDEC_DETECTION_FILTER
+        return cls.DETECTION_FILTER
+
     @staticmethod
-    def _read_exact(stream, expected_size: int) -> bytes:
-        chunks = bytearray()
-        while len(chunks) < expected_size:
-            chunk = stream.read(expected_size - len(chunks))
+    def _decode_accel_args(decode_accel: str) -> list[str]:
+        if decode_accel == "nvdec":
+            return [
+                "-hwaccel",
+                "cuda",
+                "-hwaccel_output_format",
+                "cuda",
+            ]
+        return []
+
+    @staticmethod
+    def _read_exact_into(stream, buffer_view) -> int:
+        total = 0
+        target = len(buffer_view)
+        while total < target:
+            chunk = stream.readinto(buffer_view[total:])
             if not chunk:
                 break
-            chunks.extend(chunk)
-        return bytes(chunks)
+            total += chunk
+        return total
 
     def read_video(self, path: str | Path) -> VideoData:
         metadata = self.probe_video(path)

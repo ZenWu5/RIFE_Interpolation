@@ -6,8 +6,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from inter_src.backend.model_loader import load_model
-from inter_src.utils.types import FrameArray
+from src.backend.model_loader import load_model
+from src.utils.types import FrameArray
 
 
 _DEFAULT_SCALE = 1.0
@@ -23,7 +23,7 @@ class _RIFEModelWrapper:
     def __init__(self, flownet: torch.nn.Module) -> None:
         self.flownet = flownet
 
-    def inference(self, img0: torch.Tensor, img1: torch.Tensor, timestep: float = 0.5, scale: float = 1.0) -> torch.Tensor:
+    def inference(self, img0: torch.Tensor, img1: torch.Tensor, timestep: float | torch.Tensor = 0.5, scale: float = 1.0) -> torch.Tensor:
         imgs = torch.cat((img0, img1), 1)
         scale_list = [16 / scale, 8 / scale, 4 / scale, 2 / scale, 1 / scale]
         _, _, merged = self.flownet(imgs, timestep, scale_list)
@@ -52,14 +52,16 @@ class RIFEBackend:
             raise ValueError(f"Input frame shape mismatch: {left_frame.shape} != {right_frame.shape}")
         model = self._ensure_model()
         img0, img1, original_height, original_width = self._prepare_tensors(left_frame, right_frame)
-        output_frames: list[FrameArray] = []
         with torch.inference_mode():
-            for index in range(num_frames):
-                timestep = (index + 1) / (num_frames + 1)
-                middle = model.inference(img0, img1, timestep=timestep, scale=_DEFAULT_SCALE)
-                middle = middle[:, :, :original_height, :original_width]
-                output_frames.append(self._tensor_to_frame(middle))
-        return output_frames
+            if num_frames == 1:
+                middle = model.inference(img0, img1, timestep=0.5, scale=_DEFAULT_SCALE)
+            else:
+                timestep = self._build_timestep_tensor(num_frames)
+                batched_img0 = img0.expand(num_frames, -1, -1, -1).contiguous()
+                batched_img1 = img1.expand(num_frames, -1, -1, -1).contiguous()
+                middle = model.inference(batched_img0, batched_img1, timestep=timestep, scale=_DEFAULT_SCALE)
+            middle = middle[:, :, :original_height, :original_width]
+            return self._tensor_to_frames(middle)
 
     def _ensure_model(self) -> _RIFEModelWrapper:
         if self._model is not None:
@@ -92,11 +94,21 @@ class RIFEBackend:
             tensor = tensor.to(dtype=self._dtype)
         return tensor
 
+    def _build_timestep_tensor(self, num_frames: int) -> torch.Tensor:
+        timestep = torch.linspace(
+            1.0 / (num_frames + 1),
+            num_frames / (num_frames + 1),
+            steps=num_frames,
+            device=self._device,
+            dtype=self._dtype,
+        )
+        return timestep.view(num_frames, 1, 1, 1)
+
     @staticmethod
-    def _tensor_to_frame(tensor: torch.Tensor) -> FrameArray:
-        array = tensor[0].detach().float().clamp(0.0, 1.0).cpu().numpy()
-        array = np.transpose(array, (1, 2, 0))
-        return np.ascontiguousarray((array * 255.0).round().astype(np.uint8))
+    def _tensor_to_frames(tensor: torch.Tensor) -> list[FrameArray]:
+        array = tensor.detach().float().clamp(0.0, 1.0).cpu().numpy()
+        array = np.transpose(array, (0, 2, 3, 1))
+        return [np.ascontiguousarray((frame * 255.0).round().astype(np.uint8)) for frame in array]
 
     @staticmethod
     def _resolve_device(device: str | None) -> torch.device:

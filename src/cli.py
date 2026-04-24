@@ -3,10 +3,10 @@ from __future__ import annotations
 import argparse
 from dataclasses import replace
 
-from inter_src.backend.rife_backend import RIFEBackend, RIFEBackendConfig
-from inter_src.interpolator import BlackFrameRepairPipeline
-from inter_src.io.ffmpeg_io import FFmpegVideoIO
-from inter_src.utils.progress import create_progress
+from src.backend.rife_backend import RIFEBackend, RIFEBackendConfig
+from src.interpolator import BlackFrameRepairPipeline
+from src.io.ffmpeg_io import FFmpegVideoIO
+from src.utils.progress import create_progress
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -17,7 +17,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output", "-o", required=True, help="Path to the repaired output video.")
     parser.add_argument("--max-interp-frames", type=int, default=10, help="Maximum number of consecutive black frames allowed for interpolation.")
     parser.add_argument("--device", "-d", default=None, help="Torch device for RIFE inference, e.g. cpu, cuda, cuda:0.")
-    parser.add_argument("--precision", choices=("fp32", "fp16", "bf16"), default="fp32", help="Inference precision preference.")
+    parser.add_argument("--precision","-p", choices=("fp32", "fp16", "bf16"), default="fp32", help="Inference precision preference.")
+    parser.add_argument(
+        "--decode-accel",
+        choices=("cpu", "nvdec"),
+        default="cpu",
+        help="FFmpeg decode path for black-frame detection and streaming repair input.",
+    )
     parser.add_argument(
         "--gpu-parallel-mode",
         choices=("auto", "serial", "parallel"),
@@ -42,7 +48,7 @@ def main(argv: list[str] | None = None) -> int:
         workers=args.workers,
         device=args.device,
     )
-    io_backend = FFmpegVideoIO()
+    io_backend = FFmpegVideoIO(decode_accel=args.decode_accel)
     metadata = io_backend.probe_video(args.input)
     detection_progress = create_progress(metadata.total_frames, "Detecting black frames")
     try:

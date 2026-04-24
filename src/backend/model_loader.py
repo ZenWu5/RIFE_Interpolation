@@ -4,7 +4,7 @@ from pathlib import Path
 
 import torch
 
-from inter_src.models.rife_ifnet import IFNet
+from src.models.rife_ifnet import IFNet
 
 def checkpoint_path() -> Path:
     return Path(__file__).resolve().parents[1] / "flownet.pkl"

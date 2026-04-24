@@ -7,7 +7,7 @@ import threading
 
 import torch
 
-from inter_src.utils.types import RepairTask, TaskExecutionResult
+from src.utils.types import RepairTask, TaskExecutionResult
 
 
 BackendFactory = Callable[[], object]
