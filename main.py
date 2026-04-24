@@ -1,6 +1,9 @@
-def main():
-    print("Hello from rife-interpolation!")
+from inter_src.cli import main as cli_main
+
+
+def main() -> int:
+    return cli_main()
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

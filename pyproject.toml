@@ -8,6 +8,7 @@ dependencies = [
     "av>=17.0.1",
     "opencv-python>=4.13.0.92",
     "pyside6>=6.11.0",
+    "tqdm>=4.67.1",
     "torch>=2.6.0",
     "torchvision>=0.21.0",
 ]
